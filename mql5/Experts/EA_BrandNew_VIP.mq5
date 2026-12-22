@@ -47,6 +47,8 @@ struct ActiveVipSignal
    double tp1_price;
    double tp2_price;
    double tp3_price;
+   double zone_start;
+   int    zone_hit;
   };
 
 //--- Globals
@@ -188,7 +190,7 @@ void SaveActiveSignals()
    int n = ArraySize(g_signals);
    for(int i = 0; i < n; i++)
      {
-      out += StringFormat("%s,%s,%s,%I64d,%.5f,%.5f,%.5f,%.5f\n",
+      out += StringFormat("%s,%s,%s,%I64d,%.5f,%.5f,%.5f,%.5f,%.5f,%d\n",
                           g_signals[i].prefix,
                           g_signals[i].direction,
                           g_signals[i].invalidate_on,
@@ -196,7 +198,9 @@ void SaveActiveSignals()
                           g_signals[i].sl_price,
                           g_signals[i].tp1_price,
                           g_signals[i].tp2_price,
-                          g_signals[i].tp3_price);
+                          g_signals[i].tp3_price,
+                          g_signals[i].zone_start,
+                          g_signals[i].zone_hit);
      }
    WriteCommonUtf8File(g_active_csv_path, out);
   }
@@ -216,7 +220,8 @@ void LoadActiveSignals()
       StringTrimLeft(ln);
       if(StringLen(ln) == 0) continue;
       string cols[];
-      if(StringSplit(ln, ',', cols) >= 8)
+      int ncols = StringSplit(ln, ',', cols);
+      if(ncols >= 8)
         {
          int idx = ArraySize(g_signals);
          ArrayResize(g_signals, idx + 1);
@@ -228,6 +233,8 @@ void LoadActiveSignals()
          g_signals[idx].tp1_price     = StringToDouble(cols[5]);
          g_signals[idx].tp2_price     = StringToDouble(cols[6]);
          g_signals[idx].tp3_price     = StringToDouble(cols[7]);
+         g_signals[idx].zone_start    = (ncols >= 9)  ? StringToDouble(cols[8]) : 0.0;
+         g_signals[idx].zone_hit      = (ncols >= 10) ? (int)StringToInteger(cols[9]) : 0;
         }
      }
   }
@@ -496,7 +503,7 @@ void ExecuteSignalJson(const string json)
   {
    string sig_id = "", group_code = "", direction = "", invalidate_on = "TP3", prefix = "";
    long gen_at = 0, expires_at = 0, blackout_until = 0;
-   double sl = 0.0, tp1 = 0.0, tp2 = 0.0, tp3 = 0.0, est_risk_pct = 0.0;
+   double sl = 0.0, tp1 = 0.0, tp2 = 0.0, tp3 = 0.0, zone_start = 0.0, est_risk_pct = 0.0;
    double lp[5], ll[5];
    double cicil_px = 0.0, cicil_lot = 0.0;
 
@@ -508,6 +515,7 @@ void ExecuteSignalJson(const string json)
    JsonGetLong(json, "generated_at_unix", gen_at, 0);
    JsonGetLong(json, "expires_at_unix", expires_at, 0);
    JsonGetLong(json, "blackout_until_unix", blackout_until, 0);
+   JsonGetDouble(json, "zone_start", zone_start, 0.0);
    JsonGetDouble(json, "sl_price", sl, 0.0);
    JsonGetDouble(json, "tp1_price", tp1, 0.0);
    JsonGetDouble(json, "tp2_price", tp2, 0.0);
@@ -607,6 +615,8 @@ void ExecuteSignalJson(const string json)
       meta.tp1_price     = tp1;
       meta.tp2_price     = tp2;
       meta.tp3_price     = tp3;
+      meta.zone_start    = zone_start;
+      meta.zone_hit      = (used_market || CountOpenPositionsForPrefix(prefix) > 0) ? 1 : 0;
       UpsertActiveSignal(meta);
       g_last_status = StringFormat("%s %s (%d orders)", group_code, direction, placed);
       PrintFormat("[BrandNew-VIP] Placed %d layer(s) for %s (%s %s).", placed, sig_id, group_code, direction);
@@ -667,21 +677,36 @@ void ManageVipSignalsAndPositions()
    double v_min = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
    long now_utc = (long)TimeGMT();
 
-   // 1. Auto-invalidate unfilled pending orders
+   // 1. Auto-invalidate unfilled pending orders (TP1/TP3 rule applies ONLY after zone is hit!)
+   bool signals_dirty = false;
    for(int i = ArraySize(g_signals) - 1; i >= 0; i--)
      {
       ActiveVipSignal s = g_signals[i];
       bool is_buy = (s.direction == "BUY");
+
+      if(s.zone_hit == 0)
+        {
+         bool touched = (CountOpenPositionsForPrefix(s.prefix) > 0) ||
+                        (s.zone_start > 0.0 && ((is_buy && ask <= s.zone_start) || (!is_buy && bid >= s.zone_start)));
+         if(touched)
+           {
+            g_signals[i].zone_hit = 1;
+            s.zone_hit = 1;
+            signals_dirty = true;
+           }
+        }
+
       bool invalid = false;
       if(s.expires_at > 0 && now_utc >= s.expires_at) invalid = true;
       else if(is_buy && bid <= s.sl_price) invalid = true;
       else if(!is_buy && ask >= s.sl_price) invalid = true;
-      else if(s.invalidate_on == "TP1" && ((is_buy && bid >= s.tp1_price) || (!is_buy && ask <= s.tp1_price))) invalid = true;
-      else if(s.invalidate_on == "TP3" && s.tp3_price > 0.0 && ((is_buy && bid >= s.tp3_price) || (!is_buy && ask <= s.tp3_price))) invalid = true;
+      else if(s.zone_hit == 1 && s.invalidate_on == "TP1" && ((is_buy && bid >= s.tp1_price) || (!is_buy && ask <= s.tp1_price))) invalid = true;
+      else if(s.zone_hit == 1 && s.invalidate_on == "TP3" && s.tp3_price > 0.0 && ((is_buy && bid >= s.tp3_price) || (!is_buy && ask <= s.tp3_price))) invalid = true;
 
       if(invalid)
          CancelPendingByTag(s.prefix);
      }
+   if(signals_dirty) SaveActiveSignals();
 
    // 2. Manage open positions (TP1 partial close + BE+, TP2 SL lock, runner trail)
    for(int i = PositionsTotal() - 1; i >= 0; i--)

@@ -139,40 +139,18 @@ def build_pyramid_plan(
                 ),
             )
 
-    # 2. Live price staleness & invalidation check
+    # 2. Live price staleness check (pending limits sit on the TP side BEFORE fill — only SL blow-through is stale)
     if ea_state is not None and ea_state.bid > 0.0 and ea_state.ask > 0.0:
-        if is_buy:
-            if ea_state.ask <= signal.sl:
-                return PyramidPlanResult(
-                    approved=False,
-                    reason=f"Stale BUY: live ask {ea_state.ask:.2f} <= SL {signal.sl:.2f}.",
-                )
-            if signal.invalidate_on == "TP1" and ea_state.bid >= signal.tp1:
-                return PyramidPlanResult(
-                    approved=False,
-                    reason=f"Stale BUY (G3 rule): live bid {ea_state.bid:.2f} already hit TP1 {signal.tp1:.2f}.",
-                )
-            if signal.invalidate_on == "TP3" and signal.tp3 > 0.0 and ea_state.bid >= signal.tp3:
-                return PyramidPlanResult(
-                    approved=False,
-                    reason=f"Stale BUY: live bid {ea_state.bid:.2f} already hit TP3 {signal.tp3:.2f}.",
-                )
-        else:
-            if ea_state.bid >= signal.sl:
-                return PyramidPlanResult(
-                    approved=False,
-                    reason=f"Stale SELL: live bid {ea_state.bid:.2f} >= SL {signal.sl:.2f}.",
-                )
-            if signal.invalidate_on == "TP1" and ea_state.ask <= signal.tp1:
-                return PyramidPlanResult(
-                    approved=False,
-                    reason=f"Stale SELL (G3 rule): live ask {ea_state.ask:.2f} already hit TP1 {signal.tp1:.2f}.",
-                )
-            if signal.invalidate_on == "TP3" and signal.tp3 > 0.0 and ea_state.ask <= signal.tp3:
-                return PyramidPlanResult(
-                    approved=False,
-                    reason=f"Stale SELL: live ask {ea_state.ask:.2f} already hit TP3 {signal.tp3:.2f}.",
-                )
+        if is_buy and ea_state.ask <= signal.sl:
+            return PyramidPlanResult(
+                approved=False,
+                reason=f"Stale BUY: live ask {ea_state.ask:.2f} <= SL {signal.sl:.2f}.",
+            )
+        if not is_buy and ea_state.bid >= signal.sl:
+            return PyramidPlanResult(
+                approved=False,
+                reason=f"Stale SELL: live bid {ea_state.bid:.2f} >= SL {signal.sl:.2f}.",
+            )
 
     equity = ea_state.equity if (ea_state is not None and ea_state.equity > 0.0) else 0.0
     if equity <= 0.0:

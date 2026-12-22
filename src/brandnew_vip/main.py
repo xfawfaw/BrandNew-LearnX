@@ -83,7 +83,7 @@ class VipOrchestrator:
         )
         self.pending_confirms: dict[str, PendingConfirmItem] = {}
         self.last_ea_state: EaState | None = self.bridge.read_ea_state()
-        self._seen_msg_keys: set[tuple[str, int, str]] = set()
+        self._seen_msg_keys: set[tuple[str, int]] = set()
         self._warned_dd_tiers: set[tuple[str, float]] = set()
         self._halt_alerted_day: str = ""
         self._last_reconcile_sig: tuple[int, int, int, tuple[int, ...]] | None = None
@@ -150,6 +150,21 @@ class VipOrchestrator:
         is_edit: bool,
     ) -> str:
         """Process one incoming or edited VIP message. Returns short outcome string."""
+        outcome = await self._process_channel_message(
+            group_code, group_name, text, msg_id, reply_to_msg_id, is_edit
+        )
+        logger.info("[VIP RX] %s msg=%d edit=%s -> %s", group_code, msg_id, is_edit, outcome)
+        return outcome
+
+    async def _process_channel_message(
+        self,
+        group_code: GroupCode,
+        group_name: str,
+        text: str,
+        msg_id: int,
+        reply_to_msg_id: int | None,
+        is_edit: bool,
+    ) -> str:
         if not self.runtime_state.group_enabled.get(group_code, True):
             return f"IGNORED_GROUP_DISABLED:{group_code}"
 
@@ -188,7 +203,7 @@ class VipOrchestrator:
         if ea_state is not None and ea_state.bid > 0.0 and ea_state.ask > 0.0:
             live_px = (ea_state.bid + ea_state.ask) / 2.0
 
-        dedup_key = (group_code, msg_id, "edit" if is_edit else "new")
+        dedup_key = (group_code, msg_id)
         if msg_id > 0 and dedup_key in self._seen_msg_keys:
             return "DUPLICATE_MSG"
 

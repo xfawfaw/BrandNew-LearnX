@@ -212,12 +212,49 @@ def test_overlap_guard_blocks_correlated_group_same_zone() -> None:
     assert "Overlap guard" in res.reason
 
 
-def test_g3_invalidates_when_tp1_already_hit() -> None:
-    settings = Settings()
-    sig = _sample_buy(group_code="G3", invalidate_on="TP1", tp1=3636.0)
-    res = build_pyramid_plan(sig, _cent_state(3000.0, bid=3636.10, ask=3636.40), settings)
-    assert res.approved is False
-    assert "TP1" in res.reason
+def test_pending_limit_allowed_when_live_price_above_tp1_or_below_tp3() -> None:
+    settings = Settings(
+        fixed_layer_lot=0.01,
+        pyramid_weights=[1, 1],
+        max_risk_per_signal_pct=35.0,
+        hard_max_risk_per_signal_pct=45.0,
+        max_total_open_risk_pct=50.0,
+    )
+    # Real G3 BUY 3607-3605 SL 3603 TP1 3609 while live price is 3613.95 (above TP1 before fill!)
+    g3_buy = _sample_buy(
+        sig_id="G3_3689",
+        group_code="G3",
+        zone_start=3607.0,
+        zone_end=3605.0,
+        sl=3603.0,
+        tp1=3609.0,
+        tp3=3617.0,
+        invalidate_on="TP1",
+    )
+    res_buy = build_pyramid_plan(g3_buy, _idr_std_state(500000.0, bid=3613.95, ask=3614.15), settings)
+    assert res_buy.approved is True
+
+    # Real G1 SELL 3628-3630 SL 3632 TP1 3626 TP3 3618 while live price is 3590.06 (below TP3 before fill!)
+    g1_sell = ParsedVipSignal(
+        signal_id="G1_42788",
+        group_code="G1",
+        group_name="VIP SCALPING XAUUSD",
+        direction="SELL",
+        zone_start=3628.0,
+        zone_end=3630.0,
+        sl=3632.0,
+        tp1=3626.0,
+        tp2=3622.0,
+        tp3=3618.0,
+        invalidate_on="TP3",
+    )
+    res_sell = build_pyramid_plan(g1_sell, _idr_std_state(500000.0, bid=3589.86, ask=3590.06), settings)
+    assert res_sell.approved is True
+
+    # Live price past SL is STILL rejected
+    res_sl = build_pyramid_plan(g3_buy, _idr_std_state(500000.0, bid=3602.50, ask=3602.70), settings)
+    assert res_sl.approved is False
+    assert "SL" in res_sl.reason
 
 
 def test_cicil_is_math_derived_and_respects_tp1_room() -> None:

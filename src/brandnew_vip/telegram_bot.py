@@ -897,6 +897,13 @@ class VipControlBot:
                 f"✕ Sent <code>CANCEL_SIGNAL</code> for <code>{html.escape(tag)}</code>.",
             )
 
+    async def _on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        err = context.error
+        if isinstance(err, (TimedOut, NetworkError)):
+            logger.warning("Transient Telegram network error: %s", err)
+            return
+        logger.error("Unhandled Telegram bot error: %s", err)
+
     def build_app(self) -> Application | None:
         if not self.settings.telegram_bot_token:
             logger.warning("Control bot disabled (TELEGRAM_BOT_TOKEN missing).")
@@ -908,6 +915,7 @@ class VipControlBot:
             .concurrent_updates(True)
             .build()
         )
+        app.add_error_handler(self._on_error)
         app.add_handler(CommandHandler("start", self._cmd_start))
         app.add_handler(CommandHandler("status", self._cmd_start))
         app.add_handler(CommandHandler("positions", self._cmd_positions))
