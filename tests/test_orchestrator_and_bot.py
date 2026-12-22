@@ -121,3 +121,49 @@ def test_equal_layer_count_persists_and_clamps(tmp_path: Path) -> None:
     assert orch.set_equal_layer_count(9) == 4
     assert orch.set_equal_layer_count(1) == 2
     assert orch._active_layer_weights_override() == [1, 1]
+
+
+def test_bot_formatters_and_dashboard_views(tmp_path: Path) -> None:
+    from src.brandnew_vip.parser import parse_vip_message
+    from src.brandnew_vip.pyramid import build_pyramid_plan
+    from src.brandnew_vip.telegram_bot import format_money, format_plan_html, meter_bar
+
+    assert format_money(500000, "IDR") == "Rp 500,000"
+    assert format_money(125000, "IDR", signed=True) == "+Rp 125,000"
+    assert format_money(-80000, "IDR", signed=True) == "-Rp 80,000"
+    assert format_money(30.0, "USD") == "$30.00"
+    assert format_money(3000.0, "USC") == "3,000.00 USC"
+    assert len(meter_bar(0.5, width=8)) == 8
+
+    orch = _make_orchestrator(tmp_path, mode="auto")
+    assert "BRANDNEW-VIP" in orch.bot._status_text()
+    assert "LIVE POSITIONS" in orch.bot._positions_text()
+    assert "SETTINGS &amp; CHANNELS" in orch.bot._settings_text()
+    assert "7D VIP SCORECARD" in orch.bot._scorecard_text(days=7)
+    assert "30D VIP SCORECARD" in orch.bot._scorecard_text(days=30)
+    assert "EMERGENCY CONTROLS" in orch.bot._controls_text()
+    assert "COMMAND REFERENCE" in orch.bot._help_text()
+
+    parsed = parse_vip_message(SAMPLE_G2_BUY, "G2", "VIP Day Trading")
+    assert parsed is not None
+    plan = build_pyramid_plan(parsed, orch.last_ea_state, orch.settings, layer_weights_override=[1, 1])
+    assert plan.approved is True
+    card = format_plan_html(parsed, plan, "AUTO-QUEUED VIP SIGNAL", currency="USC")
+    assert "ORDER LADDER" in card
+    assert "RISK" in card
+
+
+@pytest.mark.asyncio
+async def test_safe_edit_ignores_not_modified(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from telegram.error import BadRequest
+
+    orch = _make_orchestrator(tmp_path, mode="auto")
+    query = MagicMock()
+    query.edit_message_text = AsyncMock(
+        side_effect=BadRequest("Message is not modified: specified new message content")
+    )
+    # Must swallow cleanly without raising
+    await orch.bot._safe_edit(query, "same text")
+    query.edit_message_text.assert_awaited_once()

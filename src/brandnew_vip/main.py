@@ -22,7 +22,13 @@ from .parser import parse_admin_command, parse_vip_message
 from .pyramid import build_pyramid_plan
 from .schemas import EaState, ExecutionMode, GroupCode, RemoteAction
 from .sessions import evaluate_session
-from .telegram_bot import PendingConfirmItem, RuntimeState, VipControlBot, format_plan_html
+from .telegram_bot import (
+    PendingConfirmItem,
+    RuntimeState,
+    VipControlBot,
+    format_money,
+    format_plan_html,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +125,13 @@ class VipOrchestrator:
     def send_remote_command(self, action: RemoteAction, target_tag: str = "", ticket: int = 0) -> None:
         cmd = self.bridge.send_command(action=action, target_tag=target_tag, ticket=ticket)
         logger.info("Sent EA command %s (id=%s target=%s)", action, cmd.command_id, target_tag)
+
+    def get_hmr_status(self, now_utc: datetime | None = None) -> tuple[int, str]:
+        return self.feeds.get_hmr_blackout(
+            now_utc=now_utc,
+            pre_minutes=self.settings.hmr_pre_news_minutes,
+            post_minutes=self.settings.hmr_post_news_minutes,
+        )
 
     async def handle_channel_message(
         self,
@@ -256,7 +269,13 @@ class VipOrchestrator:
                 [[InlineKeyboardButton("❌ Cancel Signal", callback_data=f"cancel_sig:{plan.payload.comment_prefix}")]]
             )
             await self.bot.broadcast(
-                format_plan_html(parsed, plan, "⚡ AUTO-QUEUED VIP SIGNAL", currency=currency),
+                format_plan_html(
+                    parsed,
+                    plan,
+                    "AUTO-QUEUED VIP SIGNAL",
+                    currency=currency,
+                    hard_cap_pct=self.settings.hard_max_risk_per_signal_pct,
+                ),
                 reply_markup=markup,
             )
             return "QUEUED_AUTO"
@@ -288,8 +307,9 @@ class VipOrchestrator:
             format_plan_html(
                 parsed,
                 plan,
-                f"🟡 CONFIRM VIP SIGNAL ({self.settings.confirm_expiry_minutes}m TTL)",
+                f"CONFIRM SIGNAL ({self.settings.confirm_expiry_minutes}m)",
                 currency=currency,
+                hard_cap_pct=self.settings.hard_max_risk_per_signal_pct,
             ),
             reply_markup=markup,
         )
@@ -305,7 +325,13 @@ class VipOrchestrator:
         self.bridge.write_signal(item.plan.payload)
         self.journal.update_signal_status(sig_id, "QUEUED", "Confirmed via Telegram")
         currency = self.last_ea_state.currency if self.last_ea_state else "USC"
-        return format_plan_html(item.signal, item.plan, "✅ CONFIRMED & QUEUED", currency=currency)
+        return format_plan_html(
+            item.signal,
+            item.plan,
+            "CONFIRMED & QUEUED",
+            currency=currency,
+            hard_cap_pct=self.settings.hard_max_risk_per_signal_pct,
+        )
 
     def confirm_skip(self, sig_id: str) -> str:
         item = self.pending_confirms.pop(sig_id, None)
@@ -336,7 +362,13 @@ class VipOrchestrator:
                 f"SL <code>{parsed.sl:.2f}</code> TP1 <code>{parsed.tp1:.2f}</code>\n"
                 f"🚫 Planner rejected: {html.escape(plan.reason)}"
             )
-        return format_plan_html(parsed, plan, "🧪 DRY-RUN TEST SIGNAL", currency=currency)
+        return format_plan_html(
+            parsed,
+            plan,
+            "DRY-RUN TEST SIGNAL",
+            currency=currency,
+            hard_cap_pct=self.settings.hard_max_risk_per_signal_pct,
+        )
 
     async def poll_ea_and_alerts(self) -> None:
         ea_state = self.bridge.read_ea_state()
@@ -349,10 +381,10 @@ class VipOrchestrator:
         if ea_state.daily_halt and self._halt_alerted_day != today_key:
             self._halt_alerted_day = today_key
             await self.bot.broadcast(
-                f"🛑 <b>EA DAILY HALT TRIPPED</b>\n"
-                f"Eq: <code>{ea_state.equity:.2f} {ea_state.currency}</code> | "
-                f"Day Start: <code>{ea_state.daily_start_equity:.2f}</code>\n"
-                f"Use /unlock_halt only after reviewing risk."
+                f"<b>× EA DAILY HALT TRIPPED</b>\n"
+                f"Eq: <code>{format_money(ea_state.equity, ea_state.currency)}</code> │ "
+                f"Day Start: <code>{format_money(ea_state.daily_start_equity, ea_state.currency)}</code>\n"
+                f"<i>Use /unlock_halt only after reviewing risk.</i>"
             )
 
         if ea_state.daily_start_equity > 0.0:
@@ -361,9 +393,9 @@ class VipOrchestrator:
                 if dd_pct >= tier and (today_key, tier) not in self._warned_dd_tiers:
                     self._warned_dd_tiers.add((today_key, tier))
                     await self.bot.broadcast(
-                        f"⚠️ <b>Daily Drawdown Warning (-{tier:.0f}%)</b>\n"
+                        f"<b>⚠ Daily Drawdown (-{tier:.0f}%)</b>\n"
                         f"Current floating DD: <code>-{dd_pct:.2f}%</code> "
-                        f"(Eq <code>{ea_state.equity:.2f} {ea_state.currency}</code>)."
+                        f"<i>(Eq {format_money(ea_state.equity, ea_state.currency)})</i>"
                     )
 
     def cleanup_expired_confirms(self) -> None:
@@ -393,6 +425,7 @@ async def run_service() -> None:
     if app is not None:
         await app.initialize()
         await app.start()
+        await orch.bot.register_commands()
         if app.updater is not None:
             await app.updater.start_polling(drop_pending_updates=True)
 
