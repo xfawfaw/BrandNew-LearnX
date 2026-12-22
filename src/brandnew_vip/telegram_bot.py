@@ -247,6 +247,18 @@ class VipControlBot:
         except (TimedOut, NetworkError) as exc:
             logger.warning("Transient Telegram edit error: %s", exc)
 
+    async def _respond_callback(
+        self,
+        query: CallbackQuery,
+        toast: str | None,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        await asyncio.gather(
+            self._safe_answer(query, toast),
+            self._safe_edit(query, text, reply_markup),
+        )
+
     def _currency(self) -> str:
         ea = self.orch.last_ea_state
         return ea.currency if (ea is not None and ea.currency) else "IDR"
@@ -638,6 +650,7 @@ class VipControlBot:
     async def _cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.message:
             return
+        self.orch.refresh_ea_state()
         await update.message.reply_text(
             self._status_text(),
             parse_mode=ParseMode.HTML,
@@ -647,6 +660,7 @@ class VipControlBot:
     async def _cmd_positions(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.message:
             return
+        self.orch.refresh_ea_state()
         await update.message.reply_text(
             self._positions_text(),
             parse_mode=ParseMode.HTML,
@@ -760,23 +774,22 @@ class VipControlBot:
         data = query.data or ""
 
         if data == "tab:home" or data == "act:status":
-            await self._safe_answer(query, "Refreshed")
-            await self._safe_edit(query, self._status_text(), self._home_keyboard())
+            self.orch.refresh_ea_state()
+            await self._respond_callback(query, "Refreshed", self._status_text(), self._home_keyboard())
             return
 
         if data == "tab:positions":
-            await self._safe_answer(query)
-            await self._safe_edit(query, self._positions_text(), self._positions_keyboard())
+            self.orch.refresh_ea_state()
+            await self._respond_callback(query, None, self._positions_text(), self._positions_keyboard())
             return
 
         if data == "tab:settings":
-            await self._safe_answer(query)
-            await self._safe_edit(query, self._settings_text(), self._settings_keyboard())
+            await self._respond_callback(query, None, self._settings_text(), self._settings_keyboard())
             return
 
         if data == "tab:controls":
-            await self._safe_answer(query)
-            await self._safe_edit(query, self._controls_text(), self._controls_keyboard())
+            self.orch.refresh_ea_state()
+            await self._respond_callback(query, None, self._controls_text(), self._controls_keyboard())
             return
 
         if data.startswith("tab:scorecard:") or data == "act:scorecard":
@@ -786,68 +799,78 @@ class VipControlBot:
                     days = 7 if int(data.split(":")[2]) == 7 else 30
                 except ValueError:
                     days = 30
-            await self._safe_answer(query)
-            await self._safe_edit(query, self._scorecard_text(days=days), self._scorecard_keyboard(days))
+            await self._respond_callback(query, None, self._scorecard_text(days=days), self._scorecard_keyboard(days))
             return
 
         if data.startswith("mode:"):
             mode = data.split(":", 1)[1]
+            toast: str | None = None
             if mode in ("auto", "confirm", "pause"):
                 if self.orch.runtime_state.mode == mode:
                     await self._safe_answer(query, f"Already in {mode.upper()}")
                     return
                 self.orch.set_mode(mode)  # type: ignore[arg-type]
-                await self._safe_answer(query, f"Mode → {mode.upper()}")
-            await self._safe_edit(query, self._status_text(), self._home_keyboard())
+                toast = f"Mode → {mode.upper()}"
+            self.orch.refresh_ea_state()
+            await self._respond_callback(query, toast, self._status_text(), self._home_keyboard())
             return
 
         if data.startswith("grp:"):
             code = data.split(":", 1)[1]
+            toast = None
             if code in ("G1", "G2", "G3"):
                 enabled = self.orch.toggle_group(code)  # type: ignore[arg-type]
-                await self._safe_answer(query, f"{code} → {'ON' if enabled else 'OFF'}")
-            await self._safe_edit(query, self._settings_text(), self._settings_keyboard())
+                toast = f"{code} → {'ON' if enabled else 'OFF'}"
+            await self._respond_callback(query, toast, self._settings_text(), self._settings_keyboard())
             return
 
         if data == "toggle:cicil":
             new_state = not self.orch.runtime_state.cicil_enabled
             self.orch.set_cicil(new_state)
-            await self._safe_answer(query, f"Cicil → {'ON' if new_state else 'OFF'}")
-            await self._safe_edit(query, self._settings_text(), self._settings_keyboard())
+            await self._respond_callback(
+                query,
+                f"Cicil → {'ON' if new_state else 'OFF'}",
+                self._settings_text(),
+                self._settings_keyboard(),
+            )
             return
 
         if data == "cycle:layers":
             cur = self.orch.runtime_state.equal_layer_count
             nxt = 2 if cur >= 4 else cur + 1
             self.orch.set_equal_layer_count(nxt)
-            await self._safe_answer(query, f"Layers → {nxt}×{self.settings.fixed_layer_lot:.2f}")
-            await self._safe_edit(query, self._settings_text(), self._settings_keyboard())
+            await self._respond_callback(
+                query,
+                f"Layers → {nxt}×{self.settings.fixed_layer_lot:.2f}",
+                self._settings_text(),
+                self._settings_keyboard(),
+            )
             return
 
         if data.startswith("confirm_cmd:"):
             action = data.split(":", 1)[1]
             label = "CLOSE ALL positions & pending orders" if action == "CLOSE_ALL" else "CANCEL ALL pending orders"
-            await self._safe_answer(query)
             text = (
                 f"{_box_header('CONFIRM ACTION')}\n"
                 f"Are you sure you want to\n<b>{label}</b>?"
             )
-            await self._safe_edit(query, text, self._confirm_cmd_keyboard(action))
+            await self._respond_callback(query, None, text, self._confirm_cmd_keyboard(action))
             return
 
         if data.startswith("cmd:"):
             action = data.split(":", 1)[1]
             self.orch.send_remote_command(action)  # type: ignore[arg-type]
-            await self._safe_answer(query, f"Sent {action}")
             if action in ("CLOSE_ALL", "CANCEL_PENDING", "UNLOCK_HALT"):
-                await self._safe_edit(
+                await self._respond_callback(
                     query,
+                    f"Sent {action}",
                     f"{self._controls_text()}\n\n<blockquote>✓ Sent <code>{action}</code> to MT5 EA.</blockquote>",
                     self._controls_keyboard(),
                 )
             else:
-                await self._safe_edit(
+                await self._respond_callback(
                     query,
+                    f"Sent {action}",
                     f"{self._status_text()}\n\n<blockquote>✓ Sent <code>{action}</code> to MT5 EA.</blockquote>",
                     self._home_keyboard(),
                 )
@@ -855,24 +878,22 @@ class VipControlBot:
 
         if data.startswith("exec:"):
             sig_id = data.split(":", 1)[1]
-            await self._safe_answer(query, "Executing…")
             msg = await self.orch.confirm_execute(sig_id)
-            await self._safe_edit(query, msg)
+            await self._respond_callback(query, "Executed", msg)
             return
 
         if data.startswith("skip:"):
             sig_id = data.split(":", 1)[1]
-            await self._safe_answer(query, "Skipped")
             msg = self.orch.confirm_skip(sig_id)
-            await self._safe_edit(query, msg)
+            await self._respond_callback(query, "Skipped", msg)
             return
 
         if data.startswith("cancel_sig:"):
             tag = data.split(":", 1)[1]
             self.orch.send_remote_command("CANCEL_SIGNAL", target_tag=tag)
-            await self._safe_answer(query, f"Cancelling {tag}")
-            await self._safe_edit(
+            await self._respond_callback(
                 query,
+                f"Cancelling {tag}",
                 f"✕ Sent <code>CANCEL_SIGNAL</code> for <code>{html.escape(tag)}</code>.",
             )
 
@@ -881,7 +902,12 @@ class VipControlBot:
             logger.warning("Control bot disabled (TELEGRAM_BOT_TOKEN missing).")
             return None
 
-        app = Application.builder().token(self.settings.telegram_bot_token).build()
+        app = (
+            Application.builder()
+            .token(self.settings.telegram_bot_token)
+            .concurrent_updates(True)
+            .build()
+        )
         app.add_handler(CommandHandler("start", self._cmd_start))
         app.add_handler(CommandHandler("status", self._cmd_start))
         app.add_handler(CommandHandler("positions", self._cmd_positions))

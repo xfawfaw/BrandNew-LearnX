@@ -86,6 +86,7 @@ class VipOrchestrator:
         self._seen_msg_keys: set[tuple[str, int, str]] = set()
         self._warned_dd_tiers: set[tuple[str, float]] = set()
         self._halt_alerted_day: str = ""
+        self._last_reconcile_sig: tuple[int, int, int, tuple[int, ...]] | None = None
 
         self.bot = VipControlBot(self)
         self.listener = VipTelegramListener(self.settings, self.handle_channel_message)
@@ -125,6 +126,12 @@ class VipOrchestrator:
     def send_remote_command(self, action: RemoteAction, target_tag: str = "", ticket: int = 0) -> None:
         cmd = self.bridge.send_command(action=action, target_tag=target_tag, ticket=ticket)
         logger.info("Sent EA command %s (id=%s target=%s)", action, cmd.command_id, target_tag)
+
+    def refresh_ea_state(self) -> EaState | None:
+        ea_state = self.bridge.read_ea_state()
+        if ea_state is not None:
+            self.last_ea_state = ea_state
+        return self.last_ea_state
 
     def get_hmr_status(self, now_utc: datetime | None = None) -> tuple[int, str]:
         return self.feeds.get_hmr_blackout(
@@ -371,11 +378,22 @@ class VipOrchestrator:
         )
 
     async def poll_ea_and_alerts(self) -> None:
-        ea_state = self.bridge.read_ea_state()
+        ea_state = self.refresh_ea_state()
         if ea_state is None:
             return
-        self.last_ea_state = ea_state
-        self.journal.reconcile_ea_state(ea_state)
+        pos_tickets = tuple(sorted(p.ticket for p in ea_state.open_positions))
+        latest_deal = max((d.deal_ticket or d.ticket for d in ea_state.closed_deals), default=0)
+        reconcile_sig = (
+            len(ea_state.open_positions),
+            len(ea_state.closed_deals),
+            latest_deal,
+            pos_tickets,
+        )
+        if reconcile_sig != self._last_reconcile_sig and (
+            ea_state.open_positions or ea_state.closed_deals
+        ):
+            self.journal.reconcile_ea_state(ea_state)
+            self._last_reconcile_sig = reconcile_sig
 
         today_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if ea_state.daily_halt and self._halt_alerted_day != today_key:
@@ -421,14 +439,26 @@ async def run_service() -> None:
             except NotImplementedError:
                 pass
 
-    await orch.feeds.fetch_economic_calendar()
+    bg_tasks: list[asyncio.Task] = []
+
+    def _spawn_bg(coro: object, label: str) -> None:
+        task = asyncio.create_task(coro)  # type: ignore[arg-type]
+
+        def _done(t: asyncio.Task) -> None:
+            if not t.cancelled() and t.exception() is not None:
+                logger.warning("Background task %s failed: %s", label, t.exception())
+
+        task.add_done_callback(_done)
+        bg_tasks.append(task)
+
     if app is not None:
         await app.initialize()
         await app.start()
-        await orch.bot.register_commands()
         if app.updater is not None:
             await app.updater.start_polling(drop_pending_updates=True)
+        _spawn_bg(orch.bot.register_commands(), "register_commands")
 
+    _spawn_bg(orch.feeds.fetch_economic_calendar(), "fetch_calendar")
     await orch.listener.start()
     logger.info(
         "BrandNew-LearningX started (mode=%s, bridge=%s).",
@@ -442,12 +472,14 @@ async def run_service() -> None:
             await orch.poll_ea_and_alerts()
             orch.cleanup_expired_confirms()
             if time.monotonic() - last_cal_refresh >= 900.0:
-                await orch.feeds.fetch_economic_calendar()
+                _spawn_bg(orch.feeds.fetch_economic_calendar(), "refresh_calendar")
                 last_cal_refresh = time.monotonic()
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(2.0)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
+        for task in bg_tasks:
+            task.cancel()
         await orch.listener.stop()
         if app is not None:
             if app.updater is not None:
