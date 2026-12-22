@@ -1,0 +1,38 @@
+<#
+.SYNOPSIS
+    Starts BrandNew-LearningX VIP Copier silently in the background (detached via pythonw.exe).
+    Isolated from EA-LearningX (matches only brandnew_vip.main).
+#>
+$ErrorActionPreference = "Stop"
+
+$ProjectRoot = Split-Path -Parent $PSScriptRoot
+$PythonWExe  = Join-Path $ProjectRoot ".venv\Scripts\pythonw.exe"
+$PythonExe   = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+$RunnerExe   = if (Test-Path $PythonWExe) { $PythonWExe } else { $PythonExe }
+$StopScript  = Join-Path $PSScriptRoot "stop_bot.ps1"
+$LogFile     = Join-Path $ProjectRoot "logs\vip_bot.log"
+
+if (-not (Test-Path $RunnerExe)) {
+    throw "Virtual environment Python not found at $RunnerExe. Run .\scripts\run_bot.ps1 once first."
+}
+
+if (Test-Path $StopScript) {
+    & $StopScript
+    Start-Sleep -Seconds 2
+}
+
+$proc = Start-Process -FilePath $RunnerExe -ArgumentList "-m", "src.brandnew_vip.main" -WorkingDirectory $ProjectRoot -WindowStyle Hidden -PassThru
+Start-Sleep -Seconds 3
+
+$alive = Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -match "python" -and $_.CommandLine -match "brandnew_vip\.main"
+}
+
+if (-not $alive) {
+    throw "BrandNew-LearningX exited immediately after startup. Check $LogFile for details."
+}
+
+$pids = ($alive | ForEach-Object { $_.ProcessId }) -join ", "
+Write-Host "Started BrandNew-LearningX silently in background (PID: $pids)." -ForegroundColor Green
+Write-Host "Logs : Get-Content `"$LogFile`" -Tail 20 -Wait"
+Write-Host "Stop : .\scripts\stop_bot.ps1"

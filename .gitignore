@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets & local runtime
+.env
+data/
+logs/
+*.log
+*.session
+*.session-journal
+
+# Compiled MT5 binary (compiled locally via scripts/compile_ea.ps1)
+*.ex5
+
+# Git worktrees & local snapshots
+.worktrees/
+backups/
