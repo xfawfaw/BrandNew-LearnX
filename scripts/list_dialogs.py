@@ -1,4 +1,4 @@
-"""Interactive one-time Telethon login helper to discover VIP channel chat_ids.
+r"""Interactive one-time Telethon login helper to discover VIP channel chat_ids.
 
 Usage:
     .\.venv\Scripts\python.exe scripts\list_dialogs.py
@@ -28,7 +28,10 @@ async def main() -> None:
     session_path = str(settings.resolved_session_path())
     client = TelegramClient(session_path, int(settings.telegram_api_id), settings.telegram_api_hash)
 
-    await client.start(phone=settings.telegram_phone or None)
+    if settings.telegram_phone:
+        await client.start(phone=settings.telegram_phone)
+    else:
+        await client.start()
     print("\n=== Joined Channels & Groups (copy exact chat_id into .env) ===")
     async for dialog in client.iter_dialogs():
         if dialog.is_channel or dialog.is_group:
