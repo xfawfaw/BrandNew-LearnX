@@ -34,6 +34,7 @@ class RuntimeState:
 
     mode: ExecutionMode = "auto"
     cicil_enabled: bool = False
+    equal_layer_count: int = 3
     group_enabled: dict[str, bool] = field(
         default_factory=lambda: {"G1": True, "G2": True, "G3": True}
     )
@@ -45,10 +46,13 @@ class RuntimeState:
         default_mode: ExecutionMode,
         default_cicil: bool,
         default_groups: dict[str, bool],
+        default_equal_layer_count: int = 3,
     ) -> RuntimeState:
+        clamped_default = max(2, min(4, int(default_equal_layer_count)))
         state = cls(
             mode=default_mode,
             cicil_enabled=default_cicil,
+            equal_layer_count=clamped_default,
             group_enabled=dict(default_groups),
         )
         if not path.exists():
@@ -59,6 +63,8 @@ class RuntimeState:
             if mode in ("auto", "confirm", "pause"):
                 state.mode = mode
             state.cicil_enabled = bool(raw.get("cicil_enabled", default_cicil))
+            if "equal_layer_count" in raw:
+                state.equal_layer_count = max(2, min(4, int(raw["equal_layer_count"])))
             if isinstance(raw.get("group_enabled"), dict):
                 for k in ("G1", "G2", "G3"):
                     if k in raw["group_enabled"]:
@@ -74,6 +80,7 @@ class RuntimeState:
             {
                 "mode": self.mode,
                 "cicil_enabled": self.cicil_enabled,
+                "equal_layer_count": self.equal_layer_count,
                 "group_enabled": self.group_enabled,
             },
             indent=2,
@@ -128,6 +135,25 @@ class VipControlBot:
     def _control_keyboard(self) -> InlineKeyboardMarkup:
         rs = self.orch.runtime_state
         m = rs.mode
+        row3 = [
+            InlineKeyboardButton(
+                f"Cicil: {'ON' if rs.cicil_enabled else 'OFF'}",
+                callback_data="toggle:cicil",
+            ),
+        ]
+        if self.settings.fixed_layer_lot > 0.0:
+            row3.append(
+                InlineKeyboardButton(
+                    f"Layers: {rs.equal_layer_count}x{self.settings.fixed_layer_lot:.2f}",
+                    callback_data="cycle:layers",
+                )
+            )
+        row3.extend(
+            [
+                InlineKeyboardButton("Scorecard", callback_data="act:scorecard"),
+                InlineKeyboardButton("Status", callback_data="act:status"),
+            ]
+        )
         return InlineKeyboardMarkup(
             [
                 [
@@ -140,14 +166,7 @@ class VipControlBot:
                     InlineKeyboardButton(f"G2: {'ON' if rs.group_enabled.get('G2') else 'OFF'}", callback_data="grp:G2"),
                     InlineKeyboardButton(f"G3: {'ON' if rs.group_enabled.get('G3') else 'OFF'}", callback_data="grp:G3"),
                 ],
-                [
-                    InlineKeyboardButton(
-                        f"Cicil: {'ON' if rs.cicil_enabled else 'OFF'}",
-                        callback_data="toggle:cicil",
-                    ),
-                    InlineKeyboardButton("Scorecard", callback_data="act:scorecard"),
-                    InlineKeyboardButton("Status", callback_data="act:status"),
-                ],
+                row3,
                 [
                     InlineKeyboardButton("Move BE", callback_data="cmd:MOVE_BE_NOW"),
                     InlineKeyboardButton("Cancel Pend", callback_data="cmd:CANCEL_PENDING"),
@@ -159,6 +178,10 @@ class VipControlBot:
     def _status_text(self) -> str:
         ea = self.orch.last_ea_state
         rs = self.orch.runtime_state
+        if self.settings.fixed_layer_lot > 0.0:
+            layer_desc = f"{rs.equal_layer_count}x {self.settings.fixed_layer_lot:.2f} equal"
+        else:
+            layer_desc = "-".join(str(w) for w in self.settings.pyramid_weights)
         lines = [
             "<b>BrandNew-LearningX VIP Copier</b>",
             f"Mode: <b>{rs.mode.upper()}</b> | Cicil: <b>{'ON' if rs.cicil_enabled else 'OFF'}</b>",
@@ -167,9 +190,10 @@ class VipControlBot:
                 f"G2={'ON' if rs.group_enabled.get('G2') else 'OFF'} · "
                 f"G3={'ON' if rs.group_enabled.get('G3') else 'OFF'}"
             ),
-            f"Pyramid: <code>{'-'.join(str(w) for w in self.settings.pyramid_weights)}</code> | "
+            f"Layers: <code>{layer_desc}</code> | "
+            f"MaxSig: <code>{self.settings.max_concurrent_signals}</code> | "
             f"Risk/Sig: <code>{self.settings.max_risk_per_signal_pct:.1f}%</code> | "
-            f"MaxOpen: <code>{self.settings.max_total_open_risk_pct:.1f}%</code>",
+            f"HardCap: <code>{self.settings.hard_max_risk_per_signal_pct:.1f}%</code>",
         ]
         if ea is None:
             lines.append("MT5 EA: <i>No ea_state.json snapshot yet</i>")
@@ -269,6 +293,20 @@ class VipControlBot:
             reply_markup=self._control_keyboard(),
         )
 
+    async def _cmd_layers(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard(update) or not update.message:
+            return
+        arg = (context.args[0] if context.args else "").strip()
+        if arg not in ("2", "3", "4"):
+            await update.message.reply_text("Usage: /layers 2|3|4")
+            return
+        count = self.orch.set_equal_layer_count(int(arg))
+        await update.message.reply_text(
+            f"Equal layers set to <b>{count}x {self.settings.fixed_layer_lot:.2f}</b>.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._control_keyboard(),
+        )
+
     async def _cmd_scorecard(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard(update) or not update.message:
             return
@@ -334,6 +372,17 @@ class VipControlBot:
             )
             return
 
+        if data == "cycle:layers":
+            cur = self.orch.runtime_state.equal_layer_count
+            nxt = 2 if cur >= 4 else cur + 1
+            self.orch.set_equal_layer_count(nxt)
+            await query.edit_message_text(
+                self._status_text(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._control_keyboard(),
+            )
+            return
+
         if data == "act:status":
             await query.edit_message_text(
                 self._status_text(),
@@ -383,6 +432,7 @@ class VipControlBot:
         app.add_handler(CommandHandler("mode", self._cmd_mode))
         app.add_handler(CommandHandler("groups", self._cmd_groups))
         app.add_handler(CommandHandler("cicil", self._cmd_cicil))
+        app.add_handler(CommandHandler("layers", self._cmd_layers))
         app.add_handler(CommandHandler("scorecard", self._cmd_scorecard))
         app.add_handler(CommandHandler("test_signal", self._cmd_test_signal))
         app.add_handler(CommandHandler("be", lambda u, c: self._cmd_remote("MOVE_BE_NOW", u)))

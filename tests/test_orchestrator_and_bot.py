@@ -113,3 +113,11 @@ def test_session_guards_rollover_and_weekend() -> None:
     assert evaluate_session(fri_late).blocked is True
     london = datetime(2026, 12, 16, 8, 30, tzinfo=timezone.utc)
     assert evaluate_session(london).blocked is False
+
+
+def test_equal_layer_count_persists_and_clamps(tmp_path: Path) -> None:
+    orch = _make_orchestrator(tmp_path, mode="auto")
+    assert orch.set_equal_layer_count(4) == 4
+    assert orch.set_equal_layer_count(9) == 4
+    assert orch.set_equal_layer_count(1) == 2
+    assert orch._active_layer_weights_override() == [1, 1]

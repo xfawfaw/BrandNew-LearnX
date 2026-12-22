@@ -63,11 +63,17 @@ class VipOrchestrator:
             code: enabled
             for code, (_cid, _name, enabled) in self.settings.group_configs().items()
         }
+        default_equal_count = (
+            max(2, min(4, len(self.settings.pyramid_weights)))
+            if self.settings.fixed_layer_lot > 0.0
+            else 3
+        )
         self.runtime_state = RuntimeState.load(
             path=self.settings.runtime_state_path,
             default_mode=self.settings.default_execution_mode,
             default_cicil=self.settings.cicil_enabled,
             default_groups=default_groups,
+            default_equal_layer_count=default_equal_count,
         )
         self.pending_confirms: dict[str, PendingConfirmItem] = {}
         self.last_ea_state: EaState | None = self.bridge.read_ea_state()
@@ -98,6 +104,17 @@ class VipOrchestrator:
     def set_cicil(self, enabled: bool) -> None:
         self.runtime_state.cicil_enabled = enabled
         self._save_runtime()
+
+    def set_equal_layer_count(self, count: int) -> int:
+        clamped = max(2, min(4, int(count)))
+        self.runtime_state.equal_layer_count = clamped
+        self._save_runtime()
+        return clamped
+
+    def _active_layer_weights_override(self) -> list[int] | None:
+        if self.settings.fixed_layer_lot > 0.0:
+            return [1] * self.runtime_state.equal_layer_count
+        return None
 
     def send_remote_command(self, action: RemoteAction, target_tag: str = "", ticket: int = 0) -> None:
         cmd = self.bridge.send_command(action=action, target_tag=target_tag, ticket=ticket)
@@ -199,7 +216,7 @@ class VipOrchestrator:
             )
             return "REJECTED_HMR"
 
-        # 4. Build strict 1-2-3-4-5 pyramid plan with overlap & risk caps
+        # 4. Build equal fixed-lot (2-4x 0.01) or dynamic pyramid plan with overlap & risk caps
         active_sigs = self.journal.get_active_signals()
         plan = build_pyramid_plan(
             signal=parsed,
@@ -208,6 +225,7 @@ class VipOrchestrator:
             active_signals=active_sigs,
             blackout_until_unix=blackout_until,
             cicil_enabled_override=self.runtime_state.cicil_enabled,
+            layer_weights_override=self._active_layer_weights_override(),
         )
         currency = ea_state.currency if ea_state else "USC"
 
@@ -309,6 +327,7 @@ class VipOrchestrator:
             settings=self.settings,
             active_signals=self.journal.get_active_signals(),
             cicil_enabled_override=self.runtime_state.cicil_enabled,
+            layer_weights_override=self._active_layer_weights_override(),
         )
         currency = ea_state.currency if ea_state else "USC"
         if not plan.approved:

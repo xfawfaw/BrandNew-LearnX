@@ -21,10 +21,10 @@ input int    InpTimerSeconds           = 2;                   // Inbox poll & st
 
 input group "=== Risk & Safety Guards ==="
 input double InpMaxSpreadUSD           = 0.60;  // Max allowed spread in USD
-input double InpMaxDailyLossPct        = 15.0;  // Daily max REALIZED loss halt (% day start)
-input double InpEmergencyFloatLossPct  = 20.0;  // Emergency FLOATING DD halt (% day start; 0=off)
-input double InpPeakGivebackHaltPct    = 15.0;  // Intraday peak-balance trailing halt (%; 0=off)
-input double InpMaxRiskPerSignalPct    = 5.0;   // Safety cap per signal payload (% equity)
+input double InpMaxDailyLossPct        = 40.0;  // Daily max REALIZED loss halt (% day start)
+input double InpEmergencyFloatLossPct  = 55.0;  // Emergency FLOATING DD halt (% day start; 0=off)
+input double InpPeakGivebackHaltPct    = 35.0;  // Intraday peak-balance trailing halt (%; 0=off)
+input double InpMaxRiskPerSignalPct    = 50.0;  // Safety cap per signal payload (% equity)
 input double InpMaxZoneChaseUSD        = 1.50;  // Max distance past zone_start for instant market layer
 input int    InpFridayFlattenHourUTC   = 20;    // Friday flatten UTC hour (<0=off)
 input int    InpFridayFlattenMinUTC    = 30;    // Friday flatten UTC minute
@@ -33,7 +33,8 @@ input group "=== SOP TP1 / BE / Runner Trail ==="
 input double InpPostTP1_BE_USD         = 0.30;  // BE lock buffer (+USD) after TP1 hits
 input double InpRunnerTrailUSD         = 2.00;  // Runner trail distance (USD) after TP1
 input double InpRunnerTrailStepUSD     = 0.25;  // Min SL ratchet step (USD)
-input bool   InpCloseUnsplittableAtTP1 = false; // If 0.01 cannot split: true=close all, false=move BE+
+input bool   InpCloseUnsplittableAtTP1 = false; // If 0.01 cannot split (single layer): true=close all, false=move BE+
+input bool   InpBankOneLayerAtTP1      = true;  // Multi-layer 0.01 SOP: close 1 layer at TP1, BE+ rest
 
 //--- Active VIP signal metadata (persisted to active_signals.csv)
 struct ActiveVipSignal
@@ -146,6 +147,18 @@ void MarkSignalSeen(const double h)
 string GvKey(const string name) { return "BN_" + name + "_" + IntegerToString(InpMagicNumber); }
 string Tp1DoneKey(const ulong ticket) { return "BN_TP1_" + IntegerToString((long)ticket); }
 string Tp2DoneKey(const ulong ticket) { return "BN_TP2_" + IntegerToString((long)ticket); }
+string Tp1BankedKey(const string prefix) { return "BN_BK_" + DoubleToString(HashString48(prefix), 0); }
+
+int CountOpenPositionsForPrefix(const string prefix)
+  {
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(g_pos.SelectByIndex(i) && g_pos.Symbol() == _Symbol && g_pos.Magic() == InpMagicNumber)
+         if(StringFind(g_pos.Comment(), prefix) == 0) count++;
+     }
+   return count;
+  }
 
 void SaveRiskState()
   {
@@ -694,7 +707,15 @@ void ManageVipSignalsAndPositions()
          double half_vol = FloorVolume(vol * 0.5);
          if(vol < v_min * 2.0)
            {
-            if(InpCloseUnsplittableAtTP1)
+            bool already_banked = GlobalVariableCheck(Tp1BankedKey(s.prefix)) && GlobalVariableGet(Tp1BankedKey(s.prefix)) >= 0.5;
+            if(InpBankOneLayerAtTP1 && !already_banked && CountOpenPositionsForPrefix(s.prefix) >= 2)
+              {
+               g_trade.PositionClose(ticket);
+               GlobalVariableSet(Tp1BankedKey(s.prefix), 1.0);
+               GlobalVariableSet(Tp1DoneKey(ticket), 1.0);
+               continue;
+              }
+            if(InpCloseUnsplittableAtTP1 && !already_banked)
               {
                g_trade.PositionClose(ticket);
                GlobalVariableSet(Tp1DoneKey(ticket), 1.0);

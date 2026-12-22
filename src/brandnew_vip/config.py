@@ -84,18 +84,20 @@ class Settings(BaseSettings):
     telegram_allowed_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
 
     # MT5 Bridge & Symbol (isolated from EA-LearningX)
-    mt5_symbol: str = "XAUUSDc"
+    mt5_symbol: str = "XAUUSDm"
     mt5_common_files_dir: Path | None = None
 
-    # Execution & Strict VIP 1-2-3-4-5 Pyramid
+    # Execution & Equal/Pyramid Layering
     default_execution_mode: ExecutionMode = "auto"
     pyramid_weights: Annotated[list[int], NoDecode] = Field(
-        default_factory=lambda: [1, 2, 3, 4, 5]
+        default_factory=lambda: [1, 1, 1]
     )
+    fixed_layer_lot: float = Field(default=0.01, ge=0.0, le=10.0)
+    max_concurrent_signals: int = Field(default=1, ge=1, le=10)
     limit_spread_buffer_usd: float = Field(default=0.10, ge=0.0, le=1.0)
-    max_risk_per_signal_pct: float = Field(default=3.0, gt=0.0, le=20.0)
-    hard_max_risk_per_signal_pct: float = Field(default=6.0, gt=0.0, le=25.0)
-    max_total_open_risk_pct: float = Field(default=6.0, gt=0.0, le=50.0)
+    max_risk_per_signal_pct: float = Field(default=35.0, gt=0.0, le=100.0)
+    hard_max_risk_per_signal_pct: float = Field(default=45.0, gt=0.0, le=100.0)
+    max_total_open_risk_pct: float = Field(default=50.0, gt=0.0, le=100.0)
     overlap_zone_usd: float = Field(default=2.50, ge=0.0, le=20.0)
     cicil_enabled: bool = False
     cicil_lot: float = Field(default=0.01, gt=0.0, le=1.0)
@@ -136,9 +138,11 @@ class Settings(BaseSettings):
     @field_validator("pyramid_weights", mode="before")
     @classmethod
     def _validate_pyramid_weights(cls, value: object) -> list[int]:
-        weights = _parse_int_list(value, default=[1, 2, 3, 4, 5])
-        if len(weights) != 5 or any(w <= 0 for w in weights):
-            raise ValueError("PYRAMID_WEIGHTS must contain exactly 5 positive integers (e.g. 1,2,3,4,5).")
+        weights = _parse_int_list(value, default=[1, 1, 1])
+        if not (2 <= len(weights) <= 5) or any(w <= 0 for w in weights):
+            raise ValueError(
+                "PYRAMID_WEIGHTS must contain 2 to 5 positive integers (e.g. 1,1,1 or 1,2,3,4,5)."
+            )
         return weights
 
     @field_validator("daily_drawdown_warn_pcts", mode="before")

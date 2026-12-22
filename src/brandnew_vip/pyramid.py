@@ -68,6 +68,33 @@ def _estimate_existing_open_risk_money(
     return total
 
 
+def _signal_prefix(group_code: str, signal_id: str) -> str:
+    sig_short = "".join(ch for ch in signal_id if ch.isalnum())[-8:].upper()
+    return f"BN_{group_code}_{sig_short}"[:15]
+
+
+def _extract_comment_prefix(comment: str) -> str:
+    parts = comment.strip().split("_")
+    if len(parts) >= 3 and parts[0] == "BN":
+        return "_".join(parts[:3])[:15]
+    return comment.strip()[:15]
+
+
+def _count_active_signal_prefixes(
+    ea_state: EaState | None,
+    active_signals: Iterable[ParsedVipSignal],
+) -> set[str]:
+    prefixes: set[str] = set()
+    if ea_state is not None:
+        for pos in ea_state.open_positions:
+            prefixes.add(_extract_comment_prefix(pos.comment) if pos.comment else f"POS_{pos.ticket}")
+        for order in ea_state.pending_orders:
+            prefixes.add(_extract_comment_prefix(order.comment) if order.comment else f"ORD_{order.ticket}")
+    for sig in active_signals:
+        prefixes.add(_signal_prefix(sig.group_code, sig.signal_id))
+    return prefixes
+
+
 def build_pyramid_plan(
     signal: ParsedVipSignal,
     ea_state: EaState | None,
@@ -75,14 +102,27 @@ def build_pyramid_plan(
     active_signals: Iterable[ParsedVipSignal] = (),
     blackout_until_unix: int = 0,
     cicil_enabled_override: bool | None = None,
+    layer_weights_override: list[int] | None = None,
     now_unix: int | None = None,
 ) -> PyramidPlanResult:
-    """Validate risk/overlap/staleness and compute a strict 1-2-3-4-5 pyramid plan."""
+    """Validate risk/overlap/staleness and compute a fixed equal or risk-scaled pyramid plan."""
     now_ts = int(now_unix if now_unix is not None else time.time())
     is_buy = signal.direction == "BUY"
+    active_list = list(active_signals)
+
+    # 0. Max concurrent signals guard (protects 500K IDR Standard from multi-group stacking)
+    active_prefixes = _count_active_signal_prefixes(ea_state, active_list)
+    if len(active_prefixes) >= settings.max_concurrent_signals:
+        return PyramidPlanResult(
+            approved=False,
+            reason=(
+                f"Max concurrent signals reached ({len(active_prefixes)}/"
+                f"{settings.max_concurrent_signals}). Wait for active setup to close."
+            ),
+        )
 
     # 1. Cross-group overlap guard (prevents G1/G2/G3 double-stacking same zone)
-    for active in active_signals:
+    for active in active_list:
         if active.direction == signal.direction and _zones_overlap(
             signal.zone_low,
             signal.zone_high,
@@ -148,9 +188,14 @@ def build_pyramid_plan(
     raw_spread = ea_state.spread_usd if ea_state is not None else 0.0
     sl_spread_pad = max(raw_spread, 0.30)
 
-    # 3. Compute 5 evenly spaced prices across [zone_start, zone_end] with spread buffer
-    weights = list(settings.pyramid_weights)
-    n_layers = len(weights)  # always 5
+    # 3. Compute N evenly spaced prices (2..5 layers) across [zone_start, zone_end] with spread buffer
+    weights = list(layer_weights_override) if layer_weights_override else list(settings.pyramid_weights)
+    if not (2 <= len(weights) <= 5) or any(w <= 0 for w in weights):
+        return PyramidPlanResult(
+            approved=False,
+            reason="Layer weights must contain 2 to 5 positive integers.",
+        )
+    n_layers = len(weights)
     step_px = (signal.zone_end - signal.zone_start) / float(n_layers - 1)
     buf = settings.limit_spread_buffer_usd
     min_bound = (signal.sl + 0.50) if is_buy else (signal.tp1 + 0.50)
@@ -167,65 +212,101 @@ def build_pyramid_plan(
         layer_prices.append(px)
         layer_sl_dists.append(abs(px - signal.sl))
 
-    # Risk per 1.0 unit of weight vector [1, 2, 3, 4, 5]
-    unit_risk_per_lot = sum(
-        w * (dist + sl_spread_pad) * value_per_usd
-        for w, dist in zip(weights, layer_sl_dists)
-    )
-    if unit_risk_per_lot <= 0.0:
-        return PyramidPlanResult(approved=False, reason="Invalid pyramid SL distance (risk <= 0).")
-
-    # 4. Lot scaling to MAX_RISK_PER_SIGNAL_PCT with HARD_MAX_RISK_PER_SIGNAL_PCT guard
+    # 4. Lot sizing: fixed lot per weight unit (e.g. 2-4x 0.01 equal) OR dynamic risk-scaled pyramid
     target_risk_money = equity * (settings.max_risk_per_signal_pct / 100.0)
     hard_cap_money = equity * (settings.hard_max_risk_per_signal_pct / 100.0)
     warning = ""
-
-    raw_base_unit = target_risk_money / unit_risk_per_lot
-    base_unit = _floor_to_step(raw_base_unit, vol_step)
-
-    if base_unit < vol_min:
-        min_unit_risk = vol_min * unit_risk_per_lot
-        min_unit_risk_pct = (min_unit_risk / equity) * 100.0
-        if min_unit_risk <= hard_cap_money:
-            base_unit = vol_min
-            warning = (
-                f"Min-lot floor used (u={vol_min:.2f}): risk {min_unit_risk_pct:.2f}% "
-                f"exceeds target {settings.max_risk_per_signal_pct:.2f}% "
-                f"but stays under hard cap {settings.hard_max_risk_per_signal_pct:.2f}%."
-            )
-        else:
-            return PyramidPlanResult(
-                approved=False,
-                estimated_risk_pct=round(min_unit_risk_pct, 2),
-                estimated_risk_money=round(min_unit_risk, 2),
-                value_per_usd_per_lot=value_per_usd,
-                reason=(
-                    f"Account equity too small for 1-2-3-4-5 pyramid; use Standard Cent. "
-                    f"Minimum unit ({vol_min:.2f}) risks {min_unit_risk_pct:.2f}% "
-                    f"> hard cap {settings.hard_max_risk_per_signal_pct:.2f}%."
-                ),
-            )
-
     layers: list[PyramidLayer] = []
     total_lots = 0.0
     total_risk_money = 0.0
-    for idx, (w, px, dist) in enumerate(zip(weights, layer_prices, layer_sl_dists), start=1):
-        lot = round(min(vol_max, _floor_to_step(base_unit * w, vol_step)), 2)
-        if lot < vol_min:
-            lot = vol_min
-        risk_m = lot * (dist + sl_spread_pad) * value_per_usd
-        total_lots += lot
-        total_risk_money += risk_m
-        layers.append(
-            PyramidLayer(
-                label=f"L{idx}",
-                weight=w,
-                price=px,
-                lot=lot,
-                sl_distance_usd=round(dist, 2),
-                risk_money=round(risk_m, 2),
+
+    if settings.fixed_layer_lot > 0.0:
+        for idx, (w, px, dist) in enumerate(zip(weights, layer_prices, layer_sl_dists), start=1):
+            lot = round(min(vol_max, max(vol_min, _floor_to_step(settings.fixed_layer_lot * w, vol_step))), 2)
+            risk_m = lot * (dist + sl_spread_pad) * value_per_usd
+            total_lots += lot
+            total_risk_money += risk_m
+            layers.append(
+                PyramidLayer(
+                    label=f"L{idx}",
+                    weight=w,
+                    price=px,
+                    lot=lot,
+                    sl_distance_usd=round(dist, 2),
+                    risk_money=round(risk_m, 2),
+                )
             )
+        fixed_risk_pct = (total_risk_money / equity) * 100.0
+        if total_risk_money > hard_cap_money:
+            return PyramidPlanResult(
+                approved=False,
+                estimated_risk_pct=round(fixed_risk_pct, 2),
+                estimated_risk_money=round(total_risk_money, 2),
+                total_lots=round(total_lots, 2),
+                value_per_usd_per_lot=value_per_usd,
+                reason=(
+                    f"Fixed {n_layers}x{settings.fixed_layer_lot:.2f} lot risk "
+                    f"{fixed_risk_pct:.2f}% ({total_risk_money:.0f} {ea_state.currency if ea_state else ''}) "
+                    f"> hard cap {settings.hard_max_risk_per_signal_pct:.2f}%."
+                ),
+            )
+        if total_risk_money > target_risk_money:
+            warning = (
+                f"Risk {fixed_risk_pct:.2f}% exceeds soft target {settings.max_risk_per_signal_pct:.2f}% "
+                f"but stays under hard cap {settings.hard_max_risk_per_signal_pct:.2f}%."
+            )
+    else:
+        # Dynamic risk-scaled pyramid (e.g. Cent 1-2-3-4-5)
+        unit_risk_per_lot = sum(
+            w * (dist + sl_spread_pad) * value_per_usd
+            for w, dist in zip(weights, layer_sl_dists)
         )
+        if unit_risk_per_lot <= 0.0:
+            return PyramidPlanResult(approved=False, reason="Invalid pyramid SL distance (risk <= 0).")
+
+        raw_base_unit = target_risk_money / unit_risk_per_lot
+        base_unit = _floor_to_step(raw_base_unit, vol_step)
+
+        if base_unit < vol_min:
+            min_unit_risk = vol_min * unit_risk_per_lot
+            min_unit_risk_pct = (min_unit_risk / equity) * 100.0
+            if min_unit_risk <= hard_cap_money:
+                base_unit = vol_min
+                warning = (
+                    f"Min-lot floor used (u={vol_min:.2f}): risk {min_unit_risk_pct:.2f}% "
+                    f"exceeds target {settings.max_risk_per_signal_pct:.2f}% "
+                    f"but stays under hard cap {settings.hard_max_risk_per_signal_pct:.2f}%."
+                )
+            else:
+                return PyramidPlanResult(
+                    approved=False,
+                    estimated_risk_pct=round(min_unit_risk_pct, 2),
+                    estimated_risk_money=round(min_unit_risk, 2),
+                    value_per_usd_per_lot=value_per_usd,
+                    reason=(
+                        f"Account equity too small for pyramid; use Standard Cent. "
+                        f"Minimum unit ({vol_min:.2f}) risks {min_unit_risk_pct:.2f}% "
+                        f"> hard cap {settings.hard_max_risk_per_signal_pct:.2f}%."
+                    ),
+                )
+
+        for idx, (w, px, dist) in enumerate(zip(weights, layer_prices, layer_sl_dists), start=1):
+            lot = round(min(vol_max, _floor_to_step(base_unit * w, vol_step)), 2)
+            if lot < vol_min:
+                lot = vol_min
+            risk_m = lot * (dist + sl_spread_pad) * value_per_usd
+            total_lots += lot
+            total_risk_money += risk_m
+            layers.append(
+                PyramidLayer(
+                    label=f"L{idx}",
+                    weight=w,
+                    price=px,
+                    lot=lot,
+                    sl_distance_usd=round(dist, 2),
+                    risk_money=round(risk_m, 2),
+                )
+            )
 
     # 5. Optional math-derived Cicil (-10 pips before zone edge; never parsed from analyst text)
     use_cicil = settings.cicil_enabled if cicil_enabled_override is None else cicil_enabled_override
@@ -280,8 +361,20 @@ def build_pyramid_plan(
 
     risk_pct = round((total_risk_money / equity) * 100.0, 2)
     ttl_sec = int(settings.signal_ttl_hours * 3600)
-    sig_short = "".join(ch for ch in signal.signal_id if ch.isalnum())[-8:].upper()
-    comment_prefix = f"BN_{signal.group_code}_{sig_short}"[:15]
+    comment_prefix = _signal_prefix(signal.group_code, signal.signal_id)
+
+    main_layers = [lyr for lyr in layers if lyr.label.startswith("L")]
+
+    def _slot(idx: int) -> tuple[float, float]:
+        if idx < len(main_layers):
+            return main_layers[idx].price, main_layers[idx].lot
+        return 0.0, 0.0
+
+    l1_p, l1_l = _slot(0)
+    l2_p, l2_l = _slot(1)
+    l3_p, l3_l = _slot(2)
+    l4_p, l4_l = _slot(3)
+    l5_p, l5_l = _slot(4)
 
     payload = VipEaSignalPayload(
         signal_id=signal.signal_id,
@@ -297,16 +390,16 @@ def build_pyramid_plan(
         tp2_price=signal.tp2,
         tp3_price=signal.tp3,
         estimated_risk_pct=risk_pct,
-        layer1_price=layers[0].price,
-        layer1_lot=layers[0].lot,
-        layer2_price=layers[1].price,
-        layer2_lot=layers[1].lot,
-        layer3_price=layers[2].price,
-        layer3_lot=layers[2].lot,
-        layer4_price=layers[3].price,
-        layer4_lot=layers[3].lot,
-        layer5_price=layers[4].price,
-        layer5_lot=layers[4].lot,
+        layer1_price=l1_p,
+        layer1_lot=l1_l,
+        layer2_price=l2_p,
+        layer2_lot=l2_l,
+        layer3_price=l3_p,
+        layer3_lot=l3_l,
+        layer4_price=l4_p,
+        layer4_lot=l4_l,
+        layer5_price=l5_p,
+        layer5_lot=l5_l,
         cicil_price=cicil_price,
         cicil_lot=cicil_lot,
         blackout_until_unix=blackout_until_unix,
