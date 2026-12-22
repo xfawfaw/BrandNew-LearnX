@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import httpx
 from telegram import (
     BotCommand,
     CallbackQuery,
@@ -28,6 +29,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
 )
+from telegram.request import HTTPXRequest
 
 from .schemas import ExecutionMode, GroupCode, ParsedVipSignal, PyramidPlanResult
 from .sessions import evaluate_session
@@ -588,6 +590,14 @@ class VipControlBot:
     # ------------------------------------------------------------------
     # Messaging & Auth
     # ------------------------------------------------------------------
+    async def keepalive_ping(self) -> None:
+        if self.app is None:
+            return
+        try:
+            await self.app.bot.get_me()
+        except Exception:  # noqa: BLE001
+            pass
+
     async def register_commands(self) -> None:
         if self.app is None:
             return
@@ -909,9 +919,54 @@ class VipControlBot:
             logger.warning("Control bot disabled (TELEGRAM_BOT_TOKEN missing).")
             return None
 
+        api_limits = httpx.Limits(
+            max_connections=32,
+            max_keepalive_connections=16,
+            keepalive_expiry=120.0,
+        )
+        poll_limits = httpx.Limits(
+            max_connections=4,
+            max_keepalive_connections=4,
+            keepalive_expiry=120.0,
+        )
+        api_request = HTTPXRequest(
+            connection_pool_size=32,
+            connect_timeout=10.0,
+            read_timeout=15.0,
+            write_timeout=15.0,
+            pool_timeout=10.0,
+            http_version="2",
+            httpx_kwargs={
+                "limits": api_limits,
+                "transport": httpx.AsyncHTTPTransport(
+                    local_address="0.0.0.0",
+                    http2=True,
+                    limits=api_limits,
+                ),
+            },
+        )
+        poll_request = HTTPXRequest(
+            connection_pool_size=4,
+            connect_timeout=10.0,
+            read_timeout=30.0,
+            write_timeout=15.0,
+            pool_timeout=10.0,
+            http_version="2",
+            httpx_kwargs={
+                "limits": poll_limits,
+                "transport": httpx.AsyncHTTPTransport(
+                    local_address="0.0.0.0",
+                    http2=True,
+                    limits=poll_limits,
+                ),
+            },
+        )
+
         app = (
             Application.builder()
             .token(self.settings.telegram_bot_token)
+            .request(api_request)
+            .get_updates_request(poll_request)
             .concurrent_updates(True)
             .build()
         )

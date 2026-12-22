@@ -17,7 +17,8 @@
 input group "=== General & Bridge ==="
 input long   InpMagicNumber            = 20262222;            // Magic Number (isolated from EA-LearningX)
 input string InpBridgeFolder           = "BrandNew-LearningX";// Subfolder inside Common\Files
-input int    InpTimerSeconds           = 2;                   // Inbox poll & state sync interval (sec)
+input int    InpPollIntervalMs         = 500;                 // Fast inbox & command poll interval (ms)
+input int    InpStateWriteIntervalMs   = 1000;                // Periodic ea_state.json / HUD interval (ms)
 
 input group "=== Risk & Safety Guards ==="
 input double InpMaxSpreadUSD           = 0.60;  // Max allowed spread in USD
@@ -70,6 +71,7 @@ long            g_blackout_until   = 0;
 double          g_last_cmd_hash    = 0.0;
 long            g_last_cmd_ts      = 0;
 string          g_last_status      = "Ready";
+ulong           g_last_state_ms    = 0;
 
 ActiveVipSignal g_signals[];
 double          g_seen_sig_hashes[];
@@ -467,12 +469,12 @@ bool PlaceLayer(const bool is_buy,
 //+------------------------------------------------------------------+
 //| Consume queued signal JSON files from signals/*.json             |
 //+------------------------------------------------------------------+
-void ProcessSignalInbox()
+bool ProcessSignalInbox()
   {
    string fname = "";
    long search = FileFindFirst(g_signals_dir + "\\*.json", fname, FILE_COMMON);
    if(search == INVALID_HANDLE)
-      return;
+      return false;
 
    string files[];
    do
@@ -488,6 +490,7 @@ void ProcessSignalInbox()
    while(FileFindNext(search, fname));
    FileFindClose(search);
 
+   bool acted = false;
    for(int i = 0; i < ArraySize(files); i++)
      {
       string rel_path = g_signals_dir + "\\" + files[i];
@@ -496,7 +499,9 @@ void ProcessSignalInbox()
          continue;
       FileDelete(rel_path, FILE_COMMON);
       ExecuteSignalJson(json);
+      acted = true;
      }
+   return acted;
   }
 
 void ExecuteSignalJson(const string json)
@@ -630,11 +635,11 @@ void ExecuteSignalJson(const string json)
 //+------------------------------------------------------------------+
 //| Poll remote control commands from ea_command.json                |
 //+------------------------------------------------------------------+
-void ProcessRemoteCommand()
+bool ProcessRemoteCommand()
   {
    string json = "";
    if(!ReadCommonUtf8File(g_command_path, json))
-      return;
+      return false;
 
    string cmd_id = "", action = "", target_tag = "";
    long issued_at = 0;
@@ -644,13 +649,13 @@ void ProcessRemoteCommand()
    JsonGetLong(json, "issued_at_unix", issued_at, 0);
 
    if(StringLen(cmd_id) == 0 || StringLen(action) == 0)
-      return;
+      return false;
 
    double h = HashString48(cmd_id);
    if(h == g_last_cmd_hash)
-      return;
+      return false;
    if(issued_at > 0 && ((long)TimeGMT() - issued_at) > 120)
-      return;
+      return false;
 
    g_last_cmd_hash = h;
    g_last_cmd_ts   = issued_at;
@@ -664,6 +669,7 @@ void ProcessRemoteCommand()
    else if(action == "UNLOCK_HALT")   { g_daily_halt = false; g_last_status = "HALT UNLOCKED"; SaveRiskState(); }
    else if(action == "CANCEL_SIGNAL") { CancelPendingByTag(target_tag); g_last_status = "CANCEL " + target_tag; }
    else if(action == "CLOSE_GROUP")   { CancelPendingByTag(target_tag); ClosePositionsByTag(target_tag); g_last_status = "CLOSE " + target_tag; }
+   return true;
   }
 
 //+------------------------------------------------------------------+
@@ -973,9 +979,11 @@ int OnInit()
    UpdateDailyRisk();
    WriteEaStateJson();
    UpdateHud();
+   g_last_state_ms = GetTickCount64();
 
-   EventSetTimer(MathMax(1, InpTimerSeconds));
-   PrintFormat("[BrandNew-VIP] Initialized on %s (magic=%I64d, folder=%s).", _Symbol, InpMagicNumber, InpBridgeFolder);
+   int poll_ms = MathMax(200, MathMin(2000, InpPollIntervalMs));
+   EventSetMillisecondTimer(poll_ms);
+   PrintFormat("[BrandNew-VIP] Initialized on %s (magic=%I64d, folder=%s, poll=%dms).", _Symbol, InpMagicNumber, InpBridgeFolder, poll_ms);
    return INIT_SUCCEEDED;
   }
 
@@ -996,10 +1004,15 @@ void OnTimer()
   {
    UpdateDailyRisk();
    CheckFridayFlatten();
-   ProcessRemoteCommand();
-   ProcessSignalInbox();
+   bool cmd_acted = ProcessRemoteCommand();
+   bool sig_acted = ProcessSignalInbox();
    ManageVipSignalsAndPositions();
-   WriteEaStateJson();
-   UpdateHud();
+   ulong now_ms = GetTickCount64();
+   if(cmd_acted || sig_acted || (now_ms - g_last_state_ms) >= (ulong)MathMax(500, InpStateWriteIntervalMs))
+     {
+      WriteEaStateJson();
+      UpdateHud();
+      g_last_state_ms = now_ms;
+     }
   }
 //+------------------------------------------------------------------+

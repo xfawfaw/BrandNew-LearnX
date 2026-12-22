@@ -470,8 +470,13 @@ async def run_service() -> None:
         await app.initialize()
         await app.start()
         if app.updater is not None:
-            await app.updater.start_polling(drop_pending_updates=True)
+            await app.updater.start_polling(
+                drop_pending_updates=True,
+                poll_interval=0.0,
+                timeout=20,
+            )
         _spawn_bg(orch.bot.register_commands(), "register_commands")
+        _spawn_bg(orch.bot.keepalive_ping(), "initial_keepalive")
 
     _spawn_bg(orch.feeds.fetch_economic_calendar(), "fetch_calendar")
     await orch.listener.start()
@@ -482,14 +487,19 @@ async def run_service() -> None:
     )
 
     last_cal_refresh = time.monotonic()
+    last_keepalive = time.monotonic()
     try:
         while not stop_event.is_set():
             await orch.poll_ea_and_alerts()
             orch.cleanup_expired_confirms()
-            if time.monotonic() - last_cal_refresh >= 900.0:
+            now_mono = time.monotonic()
+            if app is not None and (now_mono - last_keepalive) >= 50.0:
+                _spawn_bg(orch.bot.keepalive_ping(), "keepalive_ping")
+                last_keepalive = now_mono
+            if (now_mono - last_cal_refresh) >= 900.0:
                 _spawn_bg(orch.feeds.fetch_economic_calendar(), "refresh_calendar")
-                last_cal_refresh = time.monotonic()
-            await asyncio.sleep(2.0)
+                last_cal_refresh = now_mono
+            await asyncio.sleep(1.0)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
