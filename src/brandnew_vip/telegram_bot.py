@@ -935,12 +935,12 @@ class VipControlBot:
             read_timeout=15.0,
             write_timeout=15.0,
             pool_timeout=10.0,
-            http_version="2",
+            http_version="1.1",
             httpx_kwargs={
                 "limits": api_limits,
                 "transport": httpx.AsyncHTTPTransport(
                     local_address="0.0.0.0",
-                    http2=True,
+                    http2=False,
                     limits=api_limits,
                 ),
             },
@@ -951,12 +951,12 @@ class VipControlBot:
             read_timeout=30.0,
             write_timeout=15.0,
             pool_timeout=10.0,
-            http_version="2",
+            http_version="1.1",
             httpx_kwargs={
                 "limits": poll_limits,
                 "transport": httpx.AsyncHTTPTransport(
                     local_address="0.0.0.0",
-                    http2=True,
+                    http2=False,
                     limits=poll_limits,
                 ),
             },
